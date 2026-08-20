@@ -1,0 +1,1346 @@
+<#
+.SYNOPSIS
+    One-click offline formatter for Tenable Security Center CSV exports.
+
+.DESCRIPTION
+    Opens a CSV file picker, asks whether the report is an ACAS Weekly scan or
+    an MD/MR scan, asks where the workbook should be saved, and creates a
+    validated Excel workbook using the same base filename as the source CSV.
+
+    This script is completely self-contained. It uses only Windows PowerShell
+    and local .NET Framework assemblies. It does not require internet access,
+    Microsoft Excel, ImportExcel, EPPlus, PowerShell Gallery, or credentials.
+
+.NOTES
+    Author: Austin Carlyle
+    Version: 1.0.0
+    Intended platform: Windows PowerShell 5.1 or PowerShell 7.x on Windows
+#>
+
+#requires -Version 5.1
+
+Set-StrictMode -Version Latest
+
+Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+$script:SpreadsheetNamespace = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+$script:RelationshipNamespace = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+$script:PackageRelationshipNamespace = 'http://schemas.openxmlformats.org/package/2006/relationships'
+$script:FixedZipTimestamp = [DateTimeOffset]::Parse('2000-01-01T00:00:00Z')
+$script:ModuleVersion = '1.0.0'
+
+function ConvertTo-XmlText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    if ($null -eq $Value) {
+        return ''
+    }
+
+    # XML 1.0 normalizes literal carriage returns to line feeds. Character
+    # references are not normalized, so encode CR explicitly to preserve the
+    # source value exactly during workbook read-back.
+    return ([System.Security.SecurityElement]::Escape($Value)).Replace("`r", '&#xD;')
+}
+
+function Get-ExcelColumnName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateRange(1, 16384)]
+        [int]$Index
+    )
+
+    $name = ''
+    $remaining = $Index
+    while ($remaining -gt 0) {
+        $remainder = ($remaining - 1) % 26
+        $name = ([char](65 + $remainder)) + $name
+        $remaining = [Math]::Floor(($remaining - 1) / 26)
+    }
+
+    return $name
+}
+
+function Test-RepresentableText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Value,
+
+        [Parameter(Mandatory)]
+        [int]$RecordNumber,
+
+        [Parameter(Mandatory)]
+        [string]$ColumnName
+    )
+
+    if ($null -eq $Value) {
+        return
+    }
+
+    if ($Value.Length -gt 32767) {
+        throw "Record $RecordNumber, column '$ColumnName' exceeds Excel's 32,767-character cell limit. No workbook was produced."
+    }
+
+    $index = 0
+    while ($index -lt $Value.Length) {
+        $codeUnit = [int][char]$Value[$index]
+
+        if (($codeUnit -eq 0x09) -or ($codeUnit -eq 0x0A) -or ($codeUnit -eq 0x0D)) {
+            $index++
+            continue
+        }
+
+        if (($codeUnit -ge 0xD800) -and ($codeUnit -le 0xDBFF)) {
+            if (($index + 1) -ge $Value.Length) {
+                throw "Record $RecordNumber, column '$ColumnName' contains an unpaired Unicode surrogate. No workbook was produced."
+            }
+
+            $nextCodeUnit = [int][char]$Value[$index + 1]
+            if (($nextCodeUnit -lt 0xDC00) -or ($nextCodeUnit -gt 0xDFFF)) {
+                throw "Record $RecordNumber, column '$ColumnName' contains an invalid Unicode surrogate pair. No workbook was produced."
+            }
+
+            $index += 2
+            continue
+        }
+
+        if (($codeUnit -ge 0xDC00) -and ($codeUnit -le 0xDFFF)) {
+            throw "Record $RecordNumber, column '$ColumnName' contains an unpaired Unicode surrogate. No workbook was produced."
+        }
+
+        if (($codeUnit -lt 0x20) -or ($codeUnit -eq 0xFFFE) -or ($codeUnit -eq 0xFFFF)) {
+            $hexValue = $codeUnit.ToString('X4', [Globalization.CultureInfo]::InvariantCulture)
+            throw "Record $RecordNumber, column '$ColumnName' contains XML-invalid control character U+$hexValue. No workbook was produced."
+        }
+
+        $index++
+    }
+}
+
+function Test-WorksheetName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        throw 'Worksheet names cannot be blank.'
+    }
+
+    if ($Name.Length -gt 31) {
+        throw "Worksheet name '$Name' exceeds Excel's 31-character limit."
+    }
+
+    if ($Name -match '[\\/\?\*\[\]:]') {
+        throw "Worksheet name '$Name' contains a character prohibited by Excel."
+    }
+}
+
+function Read-TenableCsv {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$Path,
+
+        [ValidateLength(1, 1)]
+        [string]$Delimiter = ','
+    )
+
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($item.Length -eq 0) {
+        throw "Input CSV '$Path' is empty."
+    }
+
+    Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+
+    $parser = [Microsoft.VisualBasic.FileIO.TextFieldParser]::new(
+        $item.FullName,
+        [Text.Encoding]::UTF8,
+        $true
+    )
+    $parser.TextFieldType = [Microsoft.VisualBasic.FileIO.FieldType]::Delimited
+    $parser.SetDelimiters([string[]]@($Delimiter))
+    $parser.HasFieldsEnclosedInQuotes = $true
+    $parser.TrimWhiteSpace = $false
+
+    try {
+        if ($parser.EndOfData) {
+            throw "Input CSV '$Path' does not contain a header record."
+        }
+
+        try {
+            [string[]]$headers = $parser.ReadFields()
+        }
+        catch [Microsoft.VisualBasic.FileIO.MalformedLineException] {
+            throw "The CSV header is malformed: $($_.Exception.Message)"
+        }
+
+        if (($null -eq $headers) -or ($headers.Count -eq 0)) {
+            throw "Input CSV '$Path' does not contain a usable header record."
+        }
+
+        $headers[0] = $headers[0].TrimStart([char[]]@([char]0xFEFF))
+
+        if ($headers.Count -gt 16384) {
+            throw "Input CSV contains $($headers.Count) columns, exceeding Excel's 16,384-column limit."
+        }
+
+        $headerSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        for ($columnIndex = 0; $columnIndex -lt $headers.Count; $columnIndex++) {
+            $header = [string]$headers[$columnIndex]
+            if ([string]::IsNullOrWhiteSpace($header)) {
+                throw "CSV column $($columnIndex + 1) has a blank header."
+            }
+
+            Test-RepresentableText -Value $header -RecordNumber 1 -ColumnName "Header $($columnIndex + 1)"
+
+            if (-not $headerSet.Add($header)) {
+                throw "CSV header '$header' is duplicated. Header names must be unique, case-insensitively."
+            }
+        }
+
+        $rows = [Collections.Generic.List[object]]::new()
+        $recordNumber = 1
+        while (-not $parser.EndOfData) {
+            $recordNumber++
+            try {
+                [string[]]$fields = $parser.ReadFields()
+            }
+            catch [Microsoft.VisualBasic.FileIO.MalformedLineException] {
+                throw "CSV record $recordNumber is malformed: $($_.Exception.Message)"
+            }
+
+            if ($null -eq $fields) {
+                continue
+            }
+
+            if ($fields.Count -ne $headers.Count) {
+                throw "CSV record $recordNumber has $($fields.Count) fields; $($headers.Count) were expected."
+            }
+
+            for ($columnIndex = 0; $columnIndex -lt $fields.Count; $columnIndex++) {
+                if ($null -eq $fields[$columnIndex]) {
+                    $fields[$columnIndex] = ''
+                }
+
+                Test-RepresentableText `
+                    -Value $fields[$columnIndex] `
+                    -RecordNumber $recordNumber `
+                    -ColumnName $headers[$columnIndex]
+            }
+
+            [void]$rows.Add($fields)
+        }
+
+        if (($rows.Count + 1) -gt 1048576) {
+            throw "Input CSV contains $($rows.Count) data records, exceeding Excel's worksheet row limit when the header is included."
+        }
+
+        return [pscustomobject]@{
+            SourcePath = $item.FullName
+            Headers    = [string[]]$headers
+            Rows       = [object[]]$rows.ToArray()
+            RowCount   = $rows.Count
+            ColumnCount = $headers.Count
+        }
+    }
+    finally {
+        $parser.Close()
+        $parser.Dispose()
+    }
+}
+
+function Get-HeaderIndex {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Headers,
+
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $matches = [Collections.Generic.List[int]]::new()
+    for ($index = 0; $index -lt $Headers.Count; $index++) {
+        if ([string]::Equals($Headers[$index], $Name, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$matches.Add($index)
+        }
+    }
+
+    if ($matches.Count -eq 0) {
+        throw "Required CSV column '$Name' was not found."
+    }
+
+    if ($matches.Count -gt 1) {
+        throw "Required CSV column '$Name' is ambiguous because it occurs more than once."
+    }
+
+    return $matches[0]
+}
+
+function New-ReportModel {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [pscustomobject]$Csv,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('ACAS', 'MD', 'MR', 'MDMR')]
+        [string]$ReportType,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    $profile = $ReportType.ToUpperInvariant()
+    $sheets = [Collections.Generic.List[object]]::new()
+    $warnings = [Collections.Generic.List[string]]::new()
+    $counts = [ordered]@{
+        Source = $Csv.RowCount
+        Critical = 0
+        High = 0
+        Medium = 0
+        Low = 0
+        Log4j = 0
+        Log4jInfo = 0
+    }
+
+    if ($profile -ne 'ACAS') {
+        Test-WorksheetName -Name $Configuration.MdMrSheetName
+        [void]$sheets.Add([pscustomobject]@{
+            Name = $Configuration.MdMrSheetName
+            Rows = $Csv.Rows
+            TableName = 'ScanResultsTable'
+        })
+
+        return [pscustomobject]@{
+            Headers = $Csv.Headers
+            Sheets = [object[]]$sheets.ToArray()
+            Counts = $counts
+            Warnings = [string[]]$warnings.ToArray()
+        }
+    }
+
+    $severityIndex = Get-HeaderIndex -Headers $Csv.Headers -Name $Configuration.SeverityColumn
+    $log4jIndices = [Collections.Generic.List[int]]::new()
+    foreach ($fieldName in $Configuration.Log4jFields) {
+        [void]$log4jIndices.Add((Get-HeaderIndex -Headers $Csv.Headers -Name $fieldName))
+    }
+
+    $severityRows = [ordered]@{}
+    foreach ($severity in $Configuration.SeverityValues) {
+        $severityRows[$severity] = [Collections.Generic.List[object]]::new()
+    }
+    $log4jRows = [Collections.Generic.List[object]]::new()
+    $unexpectedSeverities = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($rowObject in $Csv.Rows) {
+        [string[]]$row = $rowObject
+        $comparisonSeverity = $row[$severityIndex].Trim()
+        $matchedSeverity = $false
+
+        foreach ($severity in $Configuration.SeverityValues) {
+            if ([string]::Equals($comparisonSeverity, $severity, [StringComparison]::OrdinalIgnoreCase)) {
+                [void]$severityRows[$severity].Add($row)
+                $counts[$severity]++
+                $matchedSeverity = $true
+                break
+            }
+        }
+
+        $isInformational = $false
+        foreach ($informationalValue in $Configuration.InformationalValues) {
+            if ([string]::Equals($comparisonSeverity, $informationalValue, [StringComparison]::OrdinalIgnoreCase)) {
+                $isInformational = $true
+                break
+            }
+        }
+
+        if ((-not $matchedSeverity) -and (-not $isInformational)) {
+            $reportedValue = $comparisonSeverity
+            if ([string]::IsNullOrWhiteSpace($reportedValue)) {
+                $reportedValue = '<blank>'
+            }
+            [void]$unexpectedSeverities.Add($reportedValue)
+        }
+
+        $isLog4j = $false
+        foreach ($log4jIndex in $log4jIndices) {
+            if ($row[$log4jIndex] -match $Configuration.Log4jPattern) {
+                $isLog4j = $true
+                break
+            }
+        }
+
+        if ($isLog4j) {
+            [void]$log4jRows.Add($row)
+            $counts.Log4j++
+            if ($isInformational) {
+                $counts.Log4jInfo++
+            }
+        }
+    }
+
+    foreach ($unexpectedSeverity in $unexpectedSeverities) {
+        [void]$warnings.Add("Unexpected severity '$unexpectedSeverity' was retained on the '$($Configuration.FullScanSheetName)' worksheet and omitted from severity-specific worksheets.")
+    }
+
+    Test-WorksheetName -Name $Configuration.FullScanSheetName
+    [void]$sheets.Add([pscustomobject]@{
+        Name = $Configuration.FullScanSheetName
+        Rows = $Csv.Rows
+        TableName = 'FullScanTable'
+    })
+
+    $tableSequence = 1
+    foreach ($severity in $Configuration.SeverityValues) {
+        $sheetName = "$severity ($($counts[$severity]))"
+        Test-WorksheetName -Name $sheetName
+        [void]$sheets.Add([pscustomobject]@{
+            Name = $sheetName
+            Rows = [object[]]$severityRows[$severity].ToArray()
+            TableName = ('SeverityTable{0:D2}' -f $tableSequence)
+        })
+        $tableSequence++
+    }
+
+    $log4jSheetName = "Log4j ($($counts.Log4j) ($($counts.Log4jInfo) Info))"
+    Test-WorksheetName -Name $log4jSheetName
+    [void]$sheets.Add([pscustomobject]@{
+        Name = $log4jSheetName
+        Rows = [object[]]$log4jRows.ToArray()
+        TableName = 'Log4jTable'
+    })
+
+    $sheetNameSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($sheet in $sheets) {
+        if (-not $sheetNameSet.Add($sheet.Name)) {
+            throw "Worksheet name '$($sheet.Name)' is duplicated."
+        }
+    }
+
+    return [pscustomobject]@{
+        Headers = $Csv.Headers
+        Sheets = [object[]]$sheets.ToArray()
+        Counts = $counts
+        Warnings = [string[]]$warnings.ToArray()
+    }
+}
+
+function Get-TextWidthUnits {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$Text
+    )
+
+    if ([string]::IsNullOrEmpty($Text)) {
+        return 0.0
+    }
+
+    $units = 0.0
+    foreach ($character in $Text.ToCharArray()) {
+        if (($character -eq "`r") -or ($character -eq "`n")) {
+            continue
+        }
+
+        if ($character -match '[ilIjtfr\.,:;!\|\x27 ]') {
+            $units += 0.55
+        }
+        elseif ($character -match '[mwMW@%&]') {
+            $units += 1.30
+        }
+        elseif ($character -match '[A-Z0-9]') {
+            $units += 1.00
+        }
+        else {
+            $units += 0.85
+        }
+    }
+
+    return $units
+}
+
+function Get-AutoFitColumnWidths {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Headers,
+
+        [Parameter(Mandatory)]
+        [object[]]$Rows,
+
+        [Parameter(Mandatory)]
+        [double]$MinimumWidth,
+
+        [Parameter(Mandatory)]
+        [double]$MaximumWidth,
+
+        [Parameter(Mandatory)]
+        [hashtable]$ReferenceMinimumWidths
+    )
+
+    $widths = [double[]]::new($Headers.Count)
+    for ($columnIndex = 0; $columnIndex -lt $Headers.Count; $columnIndex++) {
+        $maximumUnits = Get-TextWidthUnits -Text $Headers[$columnIndex]
+        foreach ($rowObject in $Rows) {
+            [string[]]$row = $rowObject
+            $units = Get-TextWidthUnits -Text $row[$columnIndex]
+            if ($units -gt $maximumUnits) {
+                $maximumUnits = $units
+            }
+        }
+
+        $candidate = [Math]::Ceiling(($maximumUnits + 2.0) * 8.0) / 8.0
+        if ($candidate -lt $MinimumWidth) {
+            $candidate = $MinimumWidth
+        }
+        if ($ReferenceMinimumWidths.ContainsKey($Headers[$columnIndex])) {
+            $referenceMinimum = [double]$ReferenceMinimumWidths[$Headers[$columnIndex]]
+            if ($candidate -lt $referenceMinimum) {
+                $candidate = $referenceMinimum
+            }
+        }
+        if ($candidate -gt $MaximumWidth) {
+            $candidate = $MaximumWidth
+        }
+        $widths[$columnIndex] = $candidate
+    }
+
+    return $widths
+}
+
+function Write-ZipTextEntry {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSUseShouldProcessForStateChangingFunctions',
+        '',
+        Justification = 'Internal package writer is called only after Invoke-AcasScanFormatting has honored ShouldProcess.'
+    )]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [System.IO.Compression.ZipArchive]$Archive,
+
+        [Parameter(Mandatory)]
+        [string]$EntryName,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string]$Content
+    )
+
+    $entry = $Archive.CreateEntry($EntryName, [System.IO.Compression.CompressionLevel]::Optimal)
+    $entry.LastWriteTime = $script:FixedZipTimestamp
+    $stream = $entry.Open()
+    $encoding = [Text.UTF8Encoding]::new($false)
+    $writer = [IO.StreamWriter]::new($stream, $encoding)
+    try {
+        $writer.Write($Content)
+    }
+    finally {
+        $writer.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function New-ContentTypesXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$SheetCount
+    )
+
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$builder.Append('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">')
+    [void]$builder.Append('<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>')
+    [void]$builder.Append('<Default Extension="xml" ContentType="application/xml"/>')
+    [void]$builder.Append('<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>')
+    [void]$builder.Append('<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>')
+    for ($index = 1; $index -le $SheetCount; $index++) {
+        [void]$builder.Append("<Override PartName=`"/xl/worksheets/sheet$index.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>")
+        [void]$builder.Append("<Override PartName=`"/xl/tables/table$index.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml`"/>")
+    }
+    [void]$builder.Append('</Types>')
+    return $builder.ToString()
+}
+
+function New-RootRelationshipsXml {
+    [CmdletBinding()]
+    param()
+
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+}
+
+function New-WorkbookXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object[]]$Sheets
+    )
+
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$builder.Append("<workbook xmlns=`"$script:SpreadsheetNamespace`" xmlns:r=`"$script:RelationshipNamespace`">")
+    [void]$builder.Append('<workbookPr/><bookViews><workbookView activeTab="0"/></bookViews><sheets>')
+    for ($index = 0; $index -lt $Sheets.Count; $index++) {
+        $sheetName = ConvertTo-XmlText -Value $Sheets[$index].Name
+        $sheetId = $index + 1
+        [void]$builder.Append("<sheet name=`"$sheetName`" sheetId=`"$sheetId`" r:id=`"rId$sheetId`"/>")
+    }
+    [void]$builder.Append('</sheets><calcPr calcId="0" fullCalcOnLoad="1"/></workbook>')
+    return $builder.ToString()
+}
+
+function New-WorkbookRelationshipsXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$SheetCount
+    )
+
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$builder.Append("<Relationships xmlns=`"$script:PackageRelationshipNamespace`">")
+    for ($index = 1; $index -le $SheetCount; $index++) {
+        [void]$builder.Append("<Relationship Id=`"rId$index`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$index.xml`"/>")
+    }
+    $stylesRelationshipId = $SheetCount + 1
+    [void]$builder.Append("<Relationship Id=`"rId$stylesRelationshipId`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles`" Target=`"styles.xml`"/>")
+    [void]$builder.Append('</Relationships>')
+    return $builder.ToString()
+}
+
+function New-StylesXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    $headerFill = $Configuration.HeaderFill.TrimStart('#').ToUpperInvariant()
+    $stripeFill = $Configuration.StripeFill.TrimStart('#').ToUpperInvariant()
+
+    $stylesXml = @"
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="$script:SpreadsheetNamespace">
+  <fonts count="2">
+    <font><sz val="11"/><color rgb="FF000000"/><name val="Aptos Narrow"/><family val="2"/></font>
+    <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Aptos Narrow"/><family val="2"/></font>
+  </fonts>
+  <fills count="4">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF$headerFill"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF$stripeFill"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="4">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="49" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyNumberFormat="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+  </cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+  <tableStyles count="0" defaultTableStyle="$($Configuration.TableStyle)" defaultPivotStyle="PivotStyleLight16"/>
+</styleSheet>
+"@
+    return $stylesXml.TrimStart()
+}
+
+function New-WorksheetXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]]$Headers,
+
+        [Parameter(Mandatory)]
+        [object[]]$Rows,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    $lastColumnName = Get-ExcelColumnName -Index $Headers.Count
+    $lastRowNumber = $Rows.Count + 1
+    $rangeReference = "A1:$lastColumnName$lastRowNumber"
+    $bodyHeight = [double]$Configuration.BodyRowHeight
+    $headerHeight = [double]$Configuration.HeaderRowHeight
+    $numberCulture = [Globalization.CultureInfo]::InvariantCulture
+    $bodyHeightText = $bodyHeight.ToString('0.###', $numberCulture)
+    $headerHeightText = $headerHeight.ToString('0.###', $numberCulture)
+    $widths = Get-AutoFitColumnWidths `
+        -Headers $Headers `
+        -Rows $Rows `
+        -MinimumWidth ([double]$Configuration.MinimumColumnWidth) `
+        -MaximumWidth ([double]$Configuration.MaximumColumnWidth) `
+        -ReferenceMinimumWidths $Configuration.ReferenceColumnMinimumWidths
+
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$builder.Append("<worksheet xmlns=`"$script:SpreadsheetNamespace`" xmlns:r=`"$script:RelationshipNamespace`">")
+    [void]$builder.Append("<dimension ref=`"$rangeReference`"/>")
+    [void]$builder.Append('<sheetViews><sheetView workbookViewId="0"/></sheetViews>')
+    [void]$builder.Append("<sheetFormatPr defaultRowHeight=`"$bodyHeightText`"/>")
+    [void]$builder.Append('<cols>')
+    for ($columnIndex = 0; $columnIndex -lt $Headers.Count; $columnIndex++) {
+        $columnNumber = $columnIndex + 1
+        $widthText = $widths[$columnIndex].ToString('0.###', $numberCulture)
+        [void]$builder.Append("<col min=`"$columnNumber`" max=`"$columnNumber`" width=`"$widthText`" bestFit=`"1`" customWidth=`"1`"/>")
+    }
+    [void]$builder.Append('</cols><sheetData>')
+
+    [void]$builder.Append("<row r=`"1`" spans=`"1:$($Headers.Count)`" ht=`"$headerHeightText`" customHeight=`"1`">")
+    for ($columnIndex = 0; $columnIndex -lt $Headers.Count; $columnIndex++) {
+        $cellReference = "$(Get-ExcelColumnName -Index ($columnIndex + 1))1"
+        $cellText = ConvertTo-XmlText -Value $Headers[$columnIndex]
+        [void]$builder.Append("<c r=`"$cellReference`" s=`"1`" t=`"inlineStr`"><is><t xml:space=`"preserve`">$cellText</t></is></c>")
+    }
+    [void]$builder.Append('</row>')
+
+    for ($rowIndex = 0; $rowIndex -lt $Rows.Count; $rowIndex++) {
+        [string[]]$row = $Rows[$rowIndex]
+        $excelRowNumber = $rowIndex + 2
+        $styleId = 3
+        if (($rowIndex % 2) -eq 0) {
+            $styleId = 2
+        }
+        [void]$builder.Append("<row r=`"$excelRowNumber`" spans=`"1:$($Headers.Count)`" ht=`"$bodyHeightText`" customHeight=`"1`">")
+        for ($columnIndex = 0; $columnIndex -lt $Headers.Count; $columnIndex++) {
+            $cellReference = "$(Get-ExcelColumnName -Index ($columnIndex + 1))$excelRowNumber"
+            $cellText = ConvertTo-XmlText -Value $row[$columnIndex]
+            [void]$builder.Append("<c r=`"$cellReference`" s=`"$styleId`" t=`"inlineStr`"><is><t xml:space=`"preserve`">$cellText</t></is></c>")
+        }
+        [void]$builder.Append('</row>')
+    }
+
+    $classification = ConvertTo-XmlText -Value $Configuration.ClassificationLabel
+    [void]$builder.Append('</sheetData>')
+    [void]$builder.Append('<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.5" header="0.3" footer="0.3"/>')
+    [void]$builder.Append('<pageSetup orientation="portrait"/>')
+    [void]$builder.Append("<headerFooter><oddHeader>&amp;C&amp;&quot;Courier&quot;&amp;12$classification</oddHeader><oddFooter>&amp;C&amp;&quot;Courier&quot;&amp;12$classification</oddFooter></headerFooter>")
+    [void]$builder.Append('<tableParts count="1"><tablePart r:id="rId1"/></tableParts>')
+    [void]$builder.Append('</worksheet>')
+    return $builder.ToString()
+}
+
+function New-WorksheetRelationshipsXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$TableIndex
+    )
+
+    return "<?xml version=`"1.0`" encoding=`"UTF-8`" standalone=`"yes`"?><Relationships xmlns=`"$script:PackageRelationshipNamespace`"><Relationship Id=`"rId1`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/table`" Target=`"../tables/table$TableIndex.xml`"/></Relationships>"
+}
+
+function New-TableXml {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int]$TableIndex,
+
+        [Parameter(Mandatory)]
+        [string]$TableName,
+
+        [Parameter(Mandatory)]
+        [string[]]$Headers,
+
+        [Parameter(Mandatory)]
+        [int]$DataRowCount,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    $lastColumnName = Get-ExcelColumnName -Index $Headers.Count
+    $lastRowNumber = $DataRowCount + 1
+    $rangeReference = "A1:$lastColumnName$lastRowNumber"
+    $escapedTableName = ConvertTo-XmlText -Value $TableName
+
+    $builder = [Text.StringBuilder]::new()
+    [void]$builder.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+    [void]$builder.Append("<table xmlns=`"$script:SpreadsheetNamespace`" id=`"$TableIndex`" name=`"$escapedTableName`" displayName=`"$escapedTableName`" ref=`"$rangeReference`" totalsRowShown=`"0`">")
+    [void]$builder.Append("<autoFilter ref=`"$rangeReference`"/>")
+    [void]$builder.Append("<tableColumns count=`"$($Headers.Count)`">")
+    for ($columnIndex = 0; $columnIndex -lt $Headers.Count; $columnIndex++) {
+        $columnId = $columnIndex + 1
+        $columnName = ConvertTo-XmlText -Value $Headers[$columnIndex]
+        [void]$builder.Append("<tableColumn id=`"$columnId`" name=`"$columnName`"/>")
+    }
+    [void]$builder.Append('</tableColumns>')
+    [void]$builder.Append("<tableStyleInfo name=`"$($Configuration.TableStyle)`" showFirstColumn=`"0`" showLastColumn=`"0`" showRowStripes=`"1`" showColumnStripes=`"0`"/>")
+    [void]$builder.Append('</table>')
+    return $builder.ToString()
+}
+
+function Write-AcasWorkbookPackage {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
+        'PSUseShouldProcessForStateChangingFunctions',
+        '',
+        Justification = 'Internal package writer is called only after Invoke-AcasScanFormatting has honored ShouldProcess.'
+    )]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path,
+
+        [Parameter(Mandatory)]
+        [pscustomobject]$Model,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        Write-ZipTextEntry -Archive $archive -EntryName '[Content_Types].xml' -Content (New-ContentTypesXml -SheetCount $Model.Sheets.Count)
+        Write-ZipTextEntry -Archive $archive -EntryName '_rels/.rels' -Content (New-RootRelationshipsXml)
+        Write-ZipTextEntry -Archive $archive -EntryName 'xl/workbook.xml' -Content (New-WorkbookXml -Sheets $Model.Sheets)
+        Write-ZipTextEntry -Archive $archive -EntryName 'xl/_rels/workbook.xml.rels' -Content (New-WorkbookRelationshipsXml -SheetCount $Model.Sheets.Count)
+        Write-ZipTextEntry -Archive $archive -EntryName 'xl/styles.xml' -Content (New-StylesXml -Configuration $Configuration)
+
+        for ($sheetIndex = 0; $sheetIndex -lt $Model.Sheets.Count; $sheetIndex++) {
+            $sheetNumber = $sheetIndex + 1
+            $sheet = $Model.Sheets[$sheetIndex]
+            $worksheetXml = New-WorksheetXml -Headers $Model.Headers -Rows $sheet.Rows -Configuration $Configuration
+            $tableXml = New-TableXml `
+                -TableIndex $sheetNumber `
+                -TableName $sheet.TableName `
+                -Headers $Model.Headers `
+                -DataRowCount $sheet.Rows.Count `
+                -Configuration $Configuration
+
+            Write-ZipTextEntry -Archive $archive -EntryName "xl/worksheets/sheet$sheetNumber.xml" -Content $worksheetXml
+            Write-ZipTextEntry -Archive $archive -EntryName "xl/worksheets/_rels/sheet$sheetNumber.xml.rels" -Content (New-WorksheetRelationshipsXml -TableIndex $sheetNumber)
+            Write-ZipTextEntry -Archive $archive -EntryName "xl/tables/table$sheetNumber.xml" -Content $tableXml
+        }
+    }
+    finally {
+        $archive.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Get-ZipEntryText {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [IO.Compression.ZipArchive]$Archive,
+
+        [Parameter(Mandatory)]
+        [string]$EntryName
+    )
+
+    $entry = $Archive.GetEntry($EntryName)
+    if ($null -eq $entry) {
+        throw "Workbook package is missing required entry '$EntryName'."
+    }
+
+    $stream = $entry.Open()
+    $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+    try {
+        return $reader.ReadToEnd()
+    }
+    finally {
+        $reader.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Test-WorksheetEntry {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [IO.Compression.ZipArchive]$Archive,
+
+        [Parameter(Mandatory)]
+        [int]$SheetNumber,
+
+        [Parameter(Mandatory)]
+        [string[]]$ExpectedHeaders,
+
+        [Parameter(Mandatory)]
+        [object[]]$ExpectedRows,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    $entryName = "xl/worksheets/sheet$SheetNumber.xml"
+    $entry = $Archive.GetEntry($entryName)
+    if ($null -eq $entry) {
+        throw "Workbook package is missing required worksheet '$entryName'."
+    }
+
+    $stream = $entry.Open()
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.IgnoreComments = $true
+    $settings.IgnoreWhitespace = $true
+    $reader = [Xml.XmlReader]::Create($stream, $settings)
+    $actualRowCount = 0
+    $tablePartsSeen = 0
+    try {
+        while ($reader.Read()) {
+            if (($reader.NodeType -eq [Xml.XmlNodeType]::Element) -and ($reader.LocalName -eq 'f')) {
+                throw "Worksheet $SheetNumber contains a formula. Source data must be written only as literal text."
+            }
+
+            if (($reader.NodeType -eq [Xml.XmlNodeType]::Element) -and ($reader.LocalName -eq 'tableParts')) {
+                $tablePartsSeen = [int]$reader.GetAttribute('count')
+            }
+
+            if (($reader.NodeType -ne [Xml.XmlNodeType]::Element) -or ($reader.LocalName -ne 'row')) {
+                continue
+            }
+
+            $rowHeight = [double]::Parse($reader.GetAttribute('ht'), [Globalization.CultureInfo]::InvariantCulture)
+            $expectedHeight = [double]$Configuration.BodyRowHeight
+            if ($actualRowCount -eq 0) {
+                $expectedHeight = [double]$Configuration.HeaderRowHeight
+            }
+            if ([Math]::Abs($rowHeight - $expectedHeight) -gt 0.001) {
+                throw "Worksheet $SheetNumber row $($actualRowCount + 1) has height $rowHeight; $expectedHeight was expected."
+            }
+
+            $rowReader = $reader.ReadSubtree()
+            $actualValues = [Collections.Generic.List[string]]::new()
+            try {
+                while ($rowReader.Read()) {
+                    if (($rowReader.NodeType -ne [Xml.XmlNodeType]::Element) -or ($rowReader.LocalName -ne 'c')) {
+                        continue
+                    }
+
+                    $cellReader = $rowReader.ReadSubtree()
+                    $cellValue = ''
+                    try {
+                        while ($cellReader.Read()) {
+                            if (($cellReader.NodeType -eq [Xml.XmlNodeType]::Element) -and ($cellReader.LocalName -eq 'f')) {
+                                throw "Worksheet $SheetNumber contains a formula."
+                            }
+                            if (($cellReader.NodeType -eq [Xml.XmlNodeType]::Element) -and ($cellReader.LocalName -eq 't')) {
+                                $cellValue = $cellReader.ReadElementContentAsString()
+                            }
+                        }
+                    }
+                    finally {
+                        $cellReader.Dispose()
+                    }
+                    [void]$actualValues.Add($cellValue)
+                }
+            }
+            finally {
+                $rowReader.Dispose()
+            }
+
+            if ($actualValues.Count -ne $ExpectedHeaders.Count) {
+                throw "Worksheet $SheetNumber row $($actualRowCount + 1) has $($actualValues.Count) cells; $($ExpectedHeaders.Count) were expected."
+            }
+
+            [string[]]$expectedValues = $ExpectedHeaders
+            if ($actualRowCount -gt 0) {
+                $expectedDataIndex = $actualRowCount - 1
+                if ($expectedDataIndex -ge $ExpectedRows.Count) {
+                    throw "Worksheet $SheetNumber contains more data rows than expected."
+                }
+                $expectedValues = [string[]]$ExpectedRows[$expectedDataIndex]
+            }
+
+            for ($columnIndex = 0; $columnIndex -lt $ExpectedHeaders.Count; $columnIndex++) {
+                if (-not [string]::Equals($actualValues[$columnIndex], $expectedValues[$columnIndex], [StringComparison]::Ordinal)) {
+                    throw "Worksheet $SheetNumber failed read-back validation at row $($actualRowCount + 1), column $($columnIndex + 1)."
+                }
+            }
+
+            $actualRowCount++
+        }
+    }
+    finally {
+        $reader.Dispose()
+        $stream.Dispose()
+    }
+
+    if ($actualRowCount -ne ($ExpectedRows.Count + 1)) {
+        throw "Worksheet $SheetNumber has $actualRowCount total rows; $($ExpectedRows.Count + 1) were expected."
+    }
+    if ($tablePartsSeen -ne 1) {
+        throw "Worksheet $SheetNumber does not reference exactly one Excel table."
+    }
+}
+
+function Test-AcasWorkbook {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+        [string]$Path,
+
+        [Parameter(Mandatory)]
+        [pscustomobject]$Model,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Configuration
+    )
+
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+
+    $stream = [IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
+    $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
+    try {
+        [xml]$workbookDocument = Get-ZipEntryText -Archive $archive -EntryName 'xl/workbook.xml'
+        $namespaceManager = [Xml.XmlNamespaceManager]::new($workbookDocument.NameTable)
+        $namespaceManager.AddNamespace('x', $script:SpreadsheetNamespace)
+        $sheetNodes = $workbookDocument.SelectNodes('/x:workbook/x:sheets/x:sheet', $namespaceManager)
+        if ($sheetNodes.Count -ne $Model.Sheets.Count) {
+            throw "Workbook contains $($sheetNodes.Count) worksheets; $($Model.Sheets.Count) were expected."
+        }
+
+        [xml]$stylesDocument = Get-ZipEntryText -Archive $archive -EntryName 'xl/styles.xml'
+        $stylesNamespaceManager = [Xml.XmlNamespaceManager]::new($stylesDocument.NameTable)
+        $stylesNamespaceManager.AddNamespace('x', $script:SpreadsheetNamespace)
+        $wrappedAlignmentNodes = $stylesDocument.SelectNodes('/x:styleSheet/x:cellXfs/x:xf/x:alignment[@wrapText="1"]', $stylesNamespaceManager)
+        if ($wrappedAlignmentNodes.Count -lt 3) {
+            throw 'Workbook styles do not apply Wrap Text to the required header and body styles.'
+        }
+
+        for ($sheetIndex = 0; $sheetIndex -lt $Model.Sheets.Count; $sheetIndex++) {
+            $sheetNumber = $sheetIndex + 1
+            $actualSheetName = [string]$sheetNodes[$sheetIndex].name
+            $expectedSheetName = [string]$Model.Sheets[$sheetIndex].Name
+            if (-not [string]::Equals($actualSheetName, $expectedSheetName, [StringComparison]::Ordinal)) {
+                throw "Worksheet $sheetNumber is named '$actualSheetName'; '$expectedSheetName' was expected."
+            }
+
+            Test-WorksheetEntry `
+                -Archive $archive `
+                -SheetNumber $sheetNumber `
+                -ExpectedHeaders $Model.Headers `
+                -ExpectedRows $Model.Sheets[$sheetIndex].Rows `
+                -Configuration $Configuration
+
+            [xml]$tableDocument = Get-ZipEntryText -Archive $archive -EntryName "xl/tables/table$sheetNumber.xml"
+            $tableNamespaceManager = [Xml.XmlNamespaceManager]::new($tableDocument.NameTable)
+            $tableNamespaceManager.AddNamespace('x', $script:SpreadsheetNamespace)
+            $tableStyleNode = $tableDocument.SelectSingleNode('/x:table/x:tableStyleInfo', $tableNamespaceManager)
+            if (($null -eq $tableStyleNode) -or ($tableStyleNode.name -ne $Configuration.TableStyle)) {
+                throw "Worksheet $sheetNumber does not use table style '$($Configuration.TableStyle)'."
+            }
+
+            $lastColumnName = Get-ExcelColumnName -Index $Model.Headers.Count
+            $expectedReference = "A1:$lastColumnName$($Model.Sheets[$sheetIndex].Rows.Count + 1)"
+            if ($tableDocument.table.ref -ne $expectedReference) {
+                throw "Worksheet $sheetNumber table range '$($tableDocument.table.ref)' does not match '$expectedReference'."
+            }
+        }
+
+        return [pscustomobject]@{
+            Passed = $true
+            WorksheetCount = $Model.Sheets.Count
+            Worksheets = [string[]]@($Model.Sheets | ForEach-Object { $_.Name })
+            FormulaCells = 0
+            WrapTextValidated = $true
+            UniformRowHeightValidated = $true
+            TablesValidated = $true
+            CellValuesValidated = $true
+        }
+    }
+    finally {
+        $archive.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Get-OneClickConfiguration {
+    [CmdletBinding()]
+    param()
+
+    return @{
+        SeverityColumn = 'Severity'
+        SeverityValues = @('Critical', 'High', 'Medium', 'Low')
+        InformationalValues = @('Info', 'Informational')
+        Log4jFields = @('Plugin Name')
+        Log4jPattern = '(?i)\bLog4j\b|\bLog4Shell\b'
+        FullScanSheetName = 'Full Scan'
+        MdMrSheetName = 'Scan Results'
+        TableStyle = 'TableStyleMedium5'
+        HeaderFill = '#00A6D6'
+        StripeFill = '#C5EAF6'
+        HeaderRowHeight = 20.0
+        BodyRowHeight = 84.0
+        MinimumColumnWidth = 5.0
+        MaximumColumnWidth = 120.0
+        ReferenceColumnMinimumWidths = @{
+            Plugin = 7.75
+            Severity = 9.25
+            'IP Address' = 14.5
+            Protocol = 9.5
+            Port = 6.125
+            Synopsis = 85.375
+            Description = 111.625
+            'Steps to Remediate' = 20.0
+            'DNS Name' = 18.125
+            'Plugin Output' = 57.375
+        }
+        ClassificationLabel = 'UNCLASSIFIED'
+    }
+}
+
+function Get-DefaultDownloadsDirectory {
+    [CmdletBinding()]
+    param()
+
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    $downloadsDirectory = Join-Path $userProfile 'Downloads'
+    if (Test-Path -LiteralPath $downloadsDirectory -PathType Container) {
+        return $downloadsDirectory
+    }
+
+    return $userProfile
+}
+
+function Select-TenableCsvFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$InitialDirectory
+    )
+
+    $dialog = [Windows.Forms.OpenFileDialog]::new()
+    try {
+        $dialog.Title = 'Select the raw Tenable CSV scan report'
+        $dialog.Filter = 'CSV scan reports (*.csv)|*.csv'
+        $dialog.FilterIndex = 1
+        $dialog.InitialDirectory = $InitialDirectory
+        $dialog.CheckFileExists = $true
+        $dialog.CheckPathExists = $true
+        $dialog.Multiselect = $false
+        $dialog.RestoreDirectory = $true
+
+        if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) {
+            return $null
+        }
+
+        return $dialog.FileName
+    }
+    finally {
+        $dialog.Dispose()
+    }
+}
+
+function Select-ScanProfile {
+    [CmdletBinding()]
+    param()
+
+    $form = [Windows.Forms.Form]::new()
+    $form.Text = 'Select scan type'
+    $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+    $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $true
+    $form.TopMost = $true
+    $form.ClientSize = [Drawing.Size]::new(500, 160)
+
+    $label = [Windows.Forms.Label]::new()
+    $label.Text = 'How should this Tenable scan be formatted?'
+    $label.AutoSize = $true
+    $label.Font = [Drawing.Font]::new('Segoe UI', 11.0, [Drawing.FontStyle]::Regular)
+    $label.Location = [Drawing.Point]::new(82, 22)
+
+    $weeklyButton = [Windows.Forms.Button]::new()
+    $weeklyButton.Text = 'ACAS Weekly Scan'
+    $weeklyButton.Size = [Drawing.Size]::new(175, 44)
+    $weeklyButton.Location = [Drawing.Point]::new(65, 70)
+    $weeklyButton.Add_Click({
+        $form.Tag = 'ACAS'
+        $form.DialogResult = [Windows.Forms.DialogResult]::OK
+        $form.Close()
+    })
+
+    $mdMrButton = [Windows.Forms.Button]::new()
+    $mdMrButton.Text = 'MD / MR Scan'
+    $mdMrButton.Size = [Drawing.Size]::new(175, 44)
+    $mdMrButton.Location = [Drawing.Point]::new(260, 70)
+    $mdMrButton.Add_Click({
+        $form.Tag = 'MDMR'
+        $form.DialogResult = [Windows.Forms.DialogResult]::OK
+        $form.Close()
+    })
+
+    [void]$form.Controls.Add($label)
+    [void]$form.Controls.Add($weeklyButton)
+    [void]$form.Controls.Add($mdMrButton)
+    $form.AcceptButton = $weeklyButton
+
+    try {
+        if ($form.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) {
+            return $null
+        }
+
+        return [string]$form.Tag
+    }
+    finally {
+        $form.Dispose()
+    }
+}
+
+function Select-OutputDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$InitialDirectory,
+
+        [Parameter(Mandatory)]
+        [string]$OutputFileName
+    )
+
+    $dialog = [Windows.Forms.FolderBrowserDialog]::new()
+    try {
+        $dialog.Description = "Select the folder where '$OutputFileName' will be saved."
+        $dialog.SelectedPath = $InitialDirectory
+        $dialog.ShowNewFolderButton = $true
+
+        if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) {
+            return $null
+        }
+
+        return $dialog.SelectedPath
+    }
+    finally {
+        $dialog.Dispose()
+    }
+}
+
+function Start-OneClickScanFormatter {
+    [CmdletBinding()]
+    param()
+
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        throw 'This one-click version requires Windows because it uses native Windows file-selection dialogs.'
+    }
+
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+    [Windows.Forms.Application]::EnableVisualStyles()
+
+    $downloadsDirectory = Get-DefaultDownloadsDirectory
+    $inputPath = Select-TenableCsvFile -InitialDirectory $downloadsDirectory
+    if ([string]::IsNullOrWhiteSpace($inputPath)) {
+        return 'Cancelled'
+    }
+
+    $reportType = Select-ScanProfile
+    if ([string]::IsNullOrWhiteSpace($reportType)) {
+        return 'Cancelled'
+    }
+
+    $outputFileName = [IO.Path]::GetFileNameWithoutExtension($inputPath) + '.xlsx'
+    $outputDirectory = Select-OutputDirectory `
+        -InitialDirectory $downloadsDirectory `
+        -OutputFileName $outputFileName
+    if ([string]::IsNullOrWhiteSpace($outputDirectory)) {
+        return 'Cancelled'
+    }
+
+    $outputPath = Join-Path $outputDirectory $outputFileName
+    if (Test-Path -LiteralPath $outputPath -PathType Leaf) {
+        $overwriteChoice = [Windows.Forms.MessageBox]::Show(
+            "The following workbook already exists:`r`n`r`n$outputPath`r`n`r`nReplace it?",
+            'Confirm replacement',
+            [Windows.Forms.MessageBoxButtons]::YesNo,
+            [Windows.Forms.MessageBoxIcon]::Warning,
+            [Windows.Forms.MessageBoxDefaultButton]::Button2
+        )
+        if ($overwriteChoice -ne [Windows.Forms.DialogResult]::Yes) {
+            return 'Cancelled'
+        }
+    }
+
+    $temporaryPath = Join-Path $outputDirectory ('.{0}.{1}.tmp' -f $outputFileName, [guid]::NewGuid().ToString('N'))
+    [Windows.Forms.Cursor]::Current = [Windows.Forms.Cursors]::WaitCursor
+    try {
+        $configuration = Get-OneClickConfiguration
+        $csv = Read-TenableCsv -Path $inputPath
+        $model = New-ReportModel -Csv $csv -ReportType $reportType -Configuration $configuration
+
+        Write-AcasWorkbookPackage -Path $temporaryPath -Model $model -Configuration $configuration
+        [void](Test-AcasWorkbook -Path $temporaryPath -Model $model -Configuration $configuration)
+
+        Move-Item -LiteralPath $temporaryPath -Destination $outputPath -Force
+
+        $warningText = ''
+        if ($model.Warnings.Count -gt 0) {
+            $warningText = "`r`n`r`nWarnings:`r`n" + ($model.Warnings -join "`r`n")
+        }
+        $message = @"
+The workbook was created and validated successfully.
+
+Source records: $($csv.RowCount)
+Worksheets: $($model.Sheets.Count)
+Saved as: $outputPath$warningText
+"@
+        [void][Windows.Forms.MessageBox]::Show(
+            $message.Trim(),
+            'ACAS Scan Formatter - Complete',
+            [Windows.Forms.MessageBoxButtons]::OK,
+            [Windows.Forms.MessageBoxIcon]::Information
+        )
+        return 'Passed'
+    }
+    catch {
+        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+
+        [void][Windows.Forms.MessageBox]::Show(
+            "The workbook was not created.`r`n`r`n$($_.Exception.Message)",
+            'ACAS Scan Formatter - Error',
+            [Windows.Forms.MessageBoxButtons]::OK,
+            [Windows.Forms.MessageBoxIcon]::Error
+        )
+        return 'Failed'
+    }
+    finally {
+        [Windows.Forms.Cursor]::Current = [Windows.Forms.Cursors]::Default
+    }
+}
+
+try {
+    $runStatus = Start-OneClickScanFormatter
+    if ($runStatus -eq 'Failed') {
+        exit 1
+    }
+    exit 0
+}
+catch {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [void][Windows.Forms.MessageBox]::Show(
+            $_.Exception.Message,
+            'ACAS Scan Formatter - Fatal Error',
+            [Windows.Forms.MessageBoxButtons]::OK,
+            [Windows.Forms.MessageBoxIcon]::Error
+        )
+    }
+    catch {
+        Write-Error -ErrorRecord $_
+    }
+    exit 1
+}
